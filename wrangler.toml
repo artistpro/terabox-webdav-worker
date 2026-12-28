@@ -1,4 +1,4 @@
-name = "davbox"
+name = "terabox"
 main = "src/index.ts"
 # Newest runtime date the test toolchain can execute (workerd 2026-06-25 in
 # @cloudflare/vitest-pool-workers). Bumped from 2024-12-01 after auditing
@@ -89,6 +89,16 @@ class_name = "DavState"
 type = "durable-object"
 storage = "sqlite"
 
+# Worker Previews (Cloudflare Workers Builds for branches/PRs) need an explicit
+# previews block. Each Preview gets its own isolated Durable Object namespace;
+# the binding is repeated because the code reads env.DAV_STATE.
+# https://developers.cloudflare.com/workers/previews/resources/#durable-objects
+[previews]
+
+[[previews.durable_objects.bindings]]
+name = "DAV_STATE"
+class_name = "DavState"
+
 # Optional base path the WebDAV surface is served under (gdrive parity),
 # e.g. serve only below /dav/ — requests outside it 404:
 # vars = { PATH = "/dav/" }
@@ -99,7 +109,7 @@ storage = "sqlite"
 
 # USERS and COOKIE are Secrets — set them per-instance in the dashboard
 # (Settings → Variables and Secrets) or with `wrangler secret put`, never
-# as commented-out vars in this public file. Only the `ndus` cookie is
-# required — a bare value is accepted (the worker normalizes it to
-# `ndus=…; lang=en`); full cookie strings also work. `stoken` is not a
-# TeraBox field. See README "Getting your TeraBox COOKIE".
+# as commented-out vars in this public file. Paste the full browser Cookie
+# header — it is the safe, live-tested option; a bare `ndus` value can be
+# gated upstream. `stoken` is not a TeraBox field. See docs/SETUP.md
+# "Get your TeraBox cookie".
