@@ -2349,59 +2349,14 @@ async function handleGet(
     }
   };
 
-  /** A candidate that served: remember its capability URL so the next open
-   *  skips the mint chain (identity-validated, write-invalidated, self-healing). */
-  const serveSucceeded = (res: Response): Response => {
-    if (servedUrl) dlUrlCacheWrite(absPath, item, servedUrl, servedCookieless);
-    return res;
-  };
-
-  // Phase 0: a previously served capability URL — one direct CDN fetch, no
-  // filemetas re-mint, no PCS round-trip, no pacing floor. Dropped on any
-  // refusal so the ladder below (and a refreshed cache entry) takes over.
-  // The cookieless boundary recorded at mint time replays with the fetch: a
-  // post-302 URL lives on a CDN host the session must never reach. A hit
-  // slides the TTL but does NOT rewrite the entry — the replay computes its
-  // own hopped/cookieless pair (a rotating capability URL may even hop to a
-  // NEW finalUrl), and writing that back would replace the mint-time
-  // boundary — and URL — with a response this path did not re-validate.
-  const cached = dlUrlCacheGet(absPath, item);
-  if (cached) {
-    const res = await tryUrl(cached.url, { resolved: true, cookieless: cached.cookieless });
-    if (res) {
-      dlUrlCacheTouch(absPath);
-      return res;
-    }
-    dlUrlCache.delete(absPath);
-  }
-
-  // Phase 1: the PCS app-protocol route (mobile/desktop parity) — cookie in,
-  // 302 straight to the CDN, no /file/<hash> dlink hop (that hop gates
-  // datacenter IPs with 400141 "need verify"). No minting, so the happy path
-  // costs a single upstream call.
-  for (const url of client.pcsDownloadUrls(absPath)) {
-    const res = await tryUrl(url);
-    if (res) return serveSucceeded(res);
-  }
-  // Phase 2: the official /api/download dlink (token-bearing, Alist parity) —
-  // minted lazily so the fast path never pays for home/info + sign.
-  if (item.fs_id) {
-    try {
-      const official = await client.downloadLink(String(item.fs_id));
-      if (official) {
-        const res = await tryUrl(official);
-        if (res) return serveSucceeded(res);
-      }
-    } catch {
-      // official mint failed (sign/home info) — the filemetas dlink still may work
-    }
-  }
-  // Phase 3: the plain filemetas dlink; every flavour gated rethrows the last error.
-  if (item.dlink) {
-    const res = await tryUrl(item.dlink);
-    if (res) return serveSucceeded(res);
-  }
-  throw lastError;
+  // Pilot: only the provider-issued link for this exact resource.
+  // No cached capability link, constructed PCS route, host rewrite or alternate
+  // endpoint after a denial. A failed provider request is surfaced immediately.
+  const issued = item.dlink || (item.fs_id ? await client.downloadLink(String(item.fs_id)) : '');
+  if (issued) {
+    const res = await tryUrl(issued);
+    if (res) return res;
+  }  throw lastError;
 }
 
 async function handlePut(

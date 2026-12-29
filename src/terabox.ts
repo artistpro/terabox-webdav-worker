@@ -17,7 +17,7 @@ const DEFAULT_BASE_URL = 'https://www.terabox.com';
 const APP_ID = '250528';
 const CHANNEL = 'dubox';
 /** Browser UA the web flow sends on PCS uploads (TeraboxUploaderCLI). */
-const WEB_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14.2; rv:121.0) Gecko/20100101 Firefox/121.0';
+const WEB_USER_AGENT = 'Astra4-PrivateWebDAV-Pilot/1.0';
 /** Max bytes peeked from a download response to classify stream vs errno
  *  gate (~100-byte JSON bodies; anything larger is stitched back on-stream). */
 const DOWNLOAD_SNIFF_LIMIT = 8192;
@@ -509,17 +509,7 @@ export class TeraboxClient {
       throw new TeraboxError(-5, `Terabox network error: ${error instanceof Error ? error.message : String(error)}`);
     }
 
-    if (RETRY_STATUS.has(response.status) && attempt < 3) {
-      // Workers anti-pattern guard: an unread response body keeps the
-      // connection open — release it before sleeping/recursing.
-      void response.body?.cancel().catch(() => undefined);
-      // bclone pacing: honour Retry-After when present, cap the sleep at 5 s.
-      const retryAfter = Number(response.headers.get('Retry-After'));
-      const delay =
-        Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter * 1000, 5000) : attempt * 1000;
-      await this.sleep(delay);
-      return this.request<T>(path, opts, attempt + 1, jsTokenTried, rerooted);
-    }
+    // Pilot makes one upstream attempt; never retry a denial or rate/capacity limit.
     // Follow Terabox's cluster hint for the *-data upload-host endpoint.
     const domainPrefix = response.headers.get('Url-Domain-Prefix');
     if (domainPrefix) this.domainPrefix = domainPrefix;
@@ -549,32 +539,7 @@ export class TeraboxClient {
       const errno = typeof json.errno === 'number' ? json.errno : typeof json.errno === 'string' ? Number(json.errno) : 0;
 
       if (errno !== 0) {
-        // Refresh jsToken exactly once, then retry the request. The re-root
-        // latch must survive the mint recursion (otherwise a mint-then--6
-        // sequence could spend a second host change).
-        if (JS_TOKEN_ERRORS.has(errno) && !jsTokenTried) {
-          await this.ensureJsToken(true);
-          return this.request<T>(path, opts, attempt, true, rerooted);
-        }
-
-        // Some accounts are served from a mirrored host; re-root and retry —
-        // at most ONCE per request (the rerooted latch) and only to a host
-        // that actually differs (a prefix naming the host we are already on,
-        // or one that keeps arriving after the re-root, used to recurse with
-        // no bound at all: one upstream call + pace() slot per iteration
-        // until the subrequest budget or the client's timeout fired).
-        const prefix = response.headers.get('Url-Domain-Prefix');
-        if (prefix && errno === -6 && !rerooted) {
-          const host = new URL(this.baseUrl).hostname.split('.');
-          const sld = host.length >= 2 ? host[host.length - 2] : 'terabox';
-          const tld = host.length >= 2 ? host[host.length - 1]! : 'com';
-          const next = `https://${prefix}.${sld}.${tld}`;
-          if (next !== this.baseUrl) {
-            this.baseUrl = outbound(next, this.network.api).origin;
-            return this.request<T>(path, opts, attempt, jsTokenTried, true);
-          }
-        }
-
+        // Pilot does not mint again, reroot, or retry session verification failures.
         // The caller wants to inspect info[] itself; retries above still ran.
         if (opts.raw) {
           return { json: json as T, headers: response.headers, status: response.status };
@@ -599,96 +564,10 @@ export class TeraboxClient {
   }
 
   private async ensureJsToken(force = false): Promise<void> {
-    if (this.jsToken && !force) return;
-    if (!force) {
-      // A freshly minted cached token outranks the configured env JSTOKEN
-      // (the same window.jsToken Alist and TeraboxUploaderCLI ask their users
-      // to paste): a stale configured token is never marked rejected, so
-      // preferring it made every write repeat reject → force-mint → retry
-      // forever. The env token still seeds the choice while the cache is
-      // cold; only an API rejection (force) mints fresh.
-      if (JS_TOKEN_CACHE.token && Date.now() - JS_TOKEN_CACHE.at < JS_TOKEN_TTL_MS) {
-        this.jsToken = JS_TOKEN_CACHE.token;
-        return;
-      }
-      if (this.configuredJsToken) {
-        this.jsToken = this.configuredJsToken;
-        return;
-      }
-    }
-    // Concurrent gate-rejected writes share ONE in-flight mint: two parallel
-    // force-mints would otherwise hit the verification gate twice, exactly
-    // the pressure the mint cache exists to avoid.
-    let mint = inflightMint;
-    if (!mint) {
-      mint = this.mintJsToken();
-      inflightMint = mint;
-      const clear = () => {
-        if (inflightMint === mint) inflightMint = null;
-      };
-      void mint.then(clear, clear);
-    }
-    this.jsToken = await mint;
+    // Only a legitimately supplied session token; never mint or probe a verification page.
+    if (force || !this.configuredJsToken) throw new TeraboxError(400141, 'Session verification required; stop pilot');
+    this.jsToken = this.configuredJsToken;
   }
-
-  /**
-   * Mint a session-bound jsToken from the root page and record it in the
-   * module cache. The session Cookie must be sent: a token minted for an
-   * anonymous request (192 hex chars) is rejected by precreate/create with
-   * 4000023/400141 "need verify". Only a token bound to the account
-   * (128 hex chars) works.
-   */
-  private async mintJsToken(): Promise<string> {
-    const pages = [`${this.baseUrl}/`, `${this.baseUrl}/main?category=all`];
-    const outcome: string[] = [];
-    for (const page of pages) {
-      const { response, html } = await this.fetchMintPage(page);
-      const token = jsTokenFromHtml(html);
-      const landed = (response.url || page).replace(this.baseUrl, '') || '/';
-      outcome.push(`${landed}=${token ? 'token' : 'none'}`);
-      if (token) {
-        JS_TOKEN_CACHE.token = token;
-        JS_TOKEN_CACHE.at = Date.now();
-        return token;
-      }
-    }
-    // Terabox answers pages with a 302 to /simple-verify when the IP or the
-    // session is rate-limited; that page has no jsToken. Probe once without
-    // the Cookie to tell IP gating (anonymous also fails) from session
-    // gating (anonymous still carries a token) — report both outcomes.
-    const anon = await this.fetchMintPage(`${this.baseUrl}/`, false);
-    const anonToken = jsTokenFromHtml(anon.html);
-    const anonLanded = (anon.response.url || `${this.baseUrl}/`).replace(this.baseUrl, '') || '/';
-    outcome.push(`anon:${anonLanded}=${anonToken ? 'token' : 'none'}`);
-    const error = new TeraboxError(400141, 'jsToken unavailable (Terabox verification required)');
-    error.upstream = outcome.join(' ').slice(0, 300);
-    throw error;
-  }
-
-  /** Paced page fetch used for jsToken minting (with or without the session). */
-  private async fetchMintPage(url: string, withCookie = true): Promise<{ response: Response; html: string }> {
-    await this.pace();
-    try {
-      const response = await safeFetch(url, this.network.api, {
-        headers: {
-          ...(withCookie ? { Cookie: this.cookie, Referer: this.baseUrl } : {}),
-          'User-Agent': DESKTOP_APP_USER_AGENT,
-        },
-        signal: AbortSignal.timeout(MINT_TIMEOUT_MS),
-      }, withCookie);
-      if (!response.ok) throw new Error('Unexpected mint response');
-      return { response, html: await textCapped(response) };
-    } catch (error) {
-      // Raw network/abort failures here previously escaped every wrapper as
-      // a plain Error and the fetch handler answered a generic 500; every
-      // other upstream site already maps this to TeraboxError(-5) → 502.
-      throw new TeraboxError(
-        -5,
-        `Terabox mint network error: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-  }
-
   async checkLogin(): Promise<void> {
     const { json } = await this.request<{ errno?: number }>('/api/check/login');
     if (json.errno) throw new TeraboxError(json.errno, this.errorMessage(json.errno, 'Not logged in'));
@@ -835,12 +714,12 @@ export class TeraboxClient {
     // it was never a raw dlink, so the browser /file/ rewrite must not touch
     // it — re-running the rewrite would send the fetch somewhere the bytes
     // never came from.
-    if (!opts.resolved) url = browserDlinkUrl(url, new URL(this.baseUrl).hostname);
+    // Use the exact provider-returned origin; no rewrite to an alternate host.
     const credentialLess = Boolean(opts.resolved && opts.cookieless);
     let lastError: TeraboxError | undefined;
     // Resolved replays get exactly one attempt: a gate on a cached artifact
     // means re-mint, not re-token — the ladder below owns recovery.
-    const maxAttempts = opts.resolved ? 1 : 2;
+    const maxAttempts = 1;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       let target = url;
       if (attempt > 0) {
@@ -907,10 +786,7 @@ export class TeraboxClient {
       const host = downloadHost(finalUrl, target);
       const verdict = await this.classifyDownload(response, host);
       if (!verdict.error) return { response: verdict.response, finalUrl, cookieless: hopped };
-      if (attempt === 0 && JS_TOKEN_ERRORS.has(verdict.error.errno)) {
-        lastError = verdict.error;
-        continue; // remedy: fresh jsToken, exactly like the API retry
-      }
+      // Never attempt to refresh credentials after an upstream gate.
       throw verdict.error;
     }
     throw lastError ?? new TeraboxError(-5, 'Terabox download failed');
@@ -1092,100 +968,24 @@ export class TeraboxClient {
   // ---------------------------------------------------------------------------
 
   private async ensureUploadHosts(): Promise<string[]> {
-    // A host that already accepted an upload in this session is listed first.
-    if (this.uploadHost) return [this.uploadHost, ...(this.uploadHosts ?? [])];
+    if (this.uploadHost) return [this.uploadHost];
     if (this.uploadHosts) return this.uploadHosts;
-    // Account-scoped: reuse the isolate's cached candidate list so each
-    // request doesn't re-walk up to 8 locateupload origins (CPU + latency).
-    if (UPLOAD_HOSTS_CACHE.hosts && Date.now() - UPLOAD_HOSTS_CACHE.at < UPLOAD_HOSTS_TTL_MS) {
-      this.uploadHosts = UPLOAD_HOSTS_CACHE.hosts;
-      return this.uploadHosts;
-    }
-    // locateupload returns a *candidate list* (server[] plus a host fallback)
-    // and the client walks it until a cluster accepts the upload. The origin
-    // matters more than the IP: regional deployments host different clusters.
-    // Live-verified 2026-10-09: the account behind dm.terabox.com lives on
-    // dm1/dm2/kul-cdata.terabox.com, which d.terabox.com doesn't even know
-    // (it answers the c-jp/c1-jp/c2-jp table → error_code 31045 "user not
-    // exists" on every one).
-    // Origin priority: the configured base origin (authoritative, but gated
-    // from datacenter IPs), then the deployment's own data gateways
-    // (<label>-d / <label>-data, bare GETs work from anywhere — the same
-    // pattern as jp-data for the www deployment), then d.terabox.com (www's
-    // gateway → JP table), then <prefix>-data.
-    const label = new URL(this.baseUrl).hostname.split('.')[0] ?? '';
-    const deploymentGateways =
-      label && label !== 'www'
-        ? [`https://${label}-d.terabox.com`, `https://${label}-data.terabox.com`]
-        : [];
-    const origins = [
-      this.baseUrl,
-      ...deploymentGateways,
-      'https://d.terabox.com',
-      `https://${this.domainPrefix}-data.terabox.com`,
-    ];
-    let lastError: unknown;
-    for (const origin of origins) {
-      // Browser parity: the XHR runs withCredentials (session Cookie) with
-      // only its own query; fall back to a bare GET for origins that gate
-      // sessioned callers from datacenter IPs.
-      for (const session of [true, false]) {
-        try {
-          const { json } = await this.request<{ errno?: number; server?: string[]; host?: string }>(
-            '/rest/2.0/pcs/file?method=locateupload',
-            {
-              absoluteUrl: `${origin}/rest/2.0/pcs/file?method=locateupload`,
-              ...(session ? { skipCommonParams: true } : { bare: true }),
-            },
-          );
-          const candidates = [
-            ...(Array.isArray(json.server) ? json.server : []),
-            ...(json.host ? [json.host] : []),
-          ].filter((host, index, all) => typeof host === 'string' && this.network.upload.has(host.toLowerCase()) && Boolean(host) && all.indexOf(host) === index);
-          if (!candidates.length) throw es(-5);
-          this.uploadHosts = candidates;
-          UPLOAD_HOSTS_CACHE.hosts = candidates;
-          UPLOAD_HOSTS_CACHE.at = Date.now();
-          return candidates;
-        } catch (error) {
-          lastError = error;
-        }
-      }
-    }
-    // Every candidate origin failed: the cached list (if any) is bad, so drop
-    // it or every later upload re-fails identically until the isolate recycles.
-    UPLOAD_HOSTS_CACHE.hosts = null;
-    throw lastError instanceof Error ? lastError : es(-5);
+    // Query the configured origin just once. Only provider-returned, explicitly allowed host.
+    const { json } = await this.request<{ errno?: number; server?: string[]; host?: string }>(
+      '/rest/2.0/pcs/file?method=locateupload',
+      { skipCommonParams: true },
+    );
+    const candidates = [...(Array.isArray(json.server) ? json.server : []), ...(json.host ? [json.host] : [])];
+    const selected = candidates.find(host=>typeof host==='string' && this.network.upload.has(host.toLowerCase()));
+    if (!selected) throw new TeraboxError(-5, 'No allowed provider upload host');
+    this.uploadHosts = [selected];
+    return this.uploadHosts;
   }
-
   private async checkPremium(): Promise<void> {
-    if (this.premiumChecked) return;
+    // The pilot is deliberately Free-only; never fall back from an entitlement failure.
     this.premiumChecked = true;
-    // Account-scoped, not request-scoped: reuse the isolate's cached answer
-    // so every WebDAV request doesn't re-spend CPU on the membership probe.
-    if (PREMIUM_CACHE.checked) {
-      this.isPremium = PREMIUM_CACHE.isPremium;
-      return;
-    }
-    try {
-      const { json } = await this.request<{
-        errno?: number;
-        data?: { member_info?: { is_vip?: number } };
-      }>('/rest/2.0/membership/proxy/user', { query: { method: 'query', membership_version: '1.0' } });
-      this.isPremium = (json.data?.member_info?.is_vip || 0) > 0;
-      PREMIUM_CACHE.checked = true;
-      PREMIUM_CACHE.isPremium = this.isPremium;
-    } catch {
-      // bclone discards this probe's error too (`_ = f.apiCheckPremium(ctx)`):
-      // a failed premium check must not block uploads — fall back to
-      // free-tier limits (4 MiB chunks, 4 GiB file cap) for THIS request.
-      // Deliberately NOT cached: a transient 429/gate would otherwise pin
-      // the isolate to free-tier limits for its whole lifetime, turning
-      // every >4 GiB upload into a 507 for a VIP account.
-      this.isPremium = false;
-    }
+    this.isPremium = false;
   }
-
   private async precreate(
     absPath: string,
     size: number,

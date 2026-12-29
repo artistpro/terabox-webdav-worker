@@ -26,6 +26,7 @@ export interface Env {
   // Optional per-request log tag.
   LOG_PREFIX?: string;
   ASTRA_API_HOSTS?: string;
+  ASTRA_ACCESS_AUD?: string;
   ASTRA_UPLOAD_HOSTS?: string;
   ASTRA_CDN_HOSTS?: string;
   ASTRA_PILOT_WRITES?: string;

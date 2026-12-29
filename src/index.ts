@@ -134,6 +134,7 @@ function errnoIn(error: unknown, set: Set<number>): boolean {
 }
 
 function statusFor(error: unknown): number {
+  if(error instanceof TeraboxError && error.httpStatus!==undefined){if(error.httpStatus===401||error.httpStatus===403)return error.httpStatus;if(error.httpStatus===429||error.httpStatus===509)return 429;}
   if (errnoIn(error, AUTH_ERRNOS)) return 401;
   if (errIsNum(error, -9)) return 404;
   if (errIsNum(error, -8)) return 409;
@@ -174,7 +175,7 @@ function statusFor(error: unknown): number {
 }
 
 const worker: ExportedHandler<Env> = {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
 
     const log = (level: string, message: string, extra?: unknown) => {
       const tag = env.LOG_PREFIX ? `[${env.LOG_PREFIX}] ` : '';
@@ -199,6 +200,8 @@ const worker: ExportedHandler<Env> = {
     }
     // Astra 4 pilot fail-closed: private client only, no viewer or signed URLs. Requires explicit root, one strong secret, and durable quota.
     if (!safeRoot(env.ROOT_ID) || configuredCreds.length !== 1 || configuredCreds[0]!.password.length < 32 || !env.DAV_STATE || !env.ASTRA_API_HOSTS) return withSecurityHeaders(errorResponse('Pilot configuration invalid',503));
+    if (!env.ASTRA_ACCESS_AUD) return withSecurityHeaders(errorResponse('Private Access configuration required',503));
+    if (!ctx?.access || ctx.access.aud !== env.ASTRA_ACCESS_AUD) return withSecurityHeaders(errorResponse('Private Access required',403));
     const auth = (request.headers.get('Authorization')||'').length <= 2048 && validBasicAuth(request,env);
     const decision = pilotRequest(request,auth,env.ASTRA_PILOT_WRITES==='YES');
     try {
