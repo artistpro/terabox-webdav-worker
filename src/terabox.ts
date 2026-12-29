@@ -11,6 +11,7 @@ import {
 } from './sign';
 import { md5Hex } from './md5';
 import type { TeraboxItem } from './types';
+import { outbound, safeFetch, exactHosts, textCapped, validateApiDownload, type NetworkPolicy } from './security';
 
 const DEFAULT_BASE_URL = 'https://www.terabox.com';
 const APP_ID = '250528';
@@ -362,9 +363,14 @@ export class TeraboxClient {
    *  failure falls back to the isolate-local floor). */
   apiSlotReserver: ((minGapMs: number) => Promise<number>) | undefined;
 
-  constructor(cookie: string, domain = DEFAULT_BASE_URL, opts: { jsToken?: string; minGapMs?: number; maxChunkBytes?: number } = {}) {
+  private readonly network: NetworkPolicy;
+  constructor(cookie: string, domain = DEFAULT_BASE_URL, opts: { jsToken?: string; minGapMs?: number; maxChunkBytes?: number; network?: NetworkPolicy } = {}) {
     this.cookie = valuedCookie(cookie);
-    this.baseUrl = /^https?:\/\//.test(domain) ? domain : 'https://' + domain;
+    const configured = /^https:\/\//.test(domain) ? domain : 'https://' + domain;
+    this.network = opts.network ?? {api: exactHosts('www.terabox.com', true), upload: new Set(), cdn: new Set()};
+    const origin = outbound(configured, this.network.api);
+    if (origin.pathname !== '/' || origin.search) throw new Error('Invalid configured origin');
+    this.baseUrl = origin.origin;
     this.configuredJsToken = (opts.jsToken || '').trim();
     this.minGapMs = typeof opts.minGapMs === 'number' && opts.minGapMs >= 0 ? opts.minGapMs : DEFAULT_MIN_GAP_MS;
     this.maxChunkBytes =
@@ -444,7 +450,10 @@ export class TeraboxClient {
     jsTokenTried = false,
     rerooted = false,
   ): Promise<ApiResult<T>> {
-    const url = new URL(opts.absoluteUrl || this.baseUrl + path);
+    const candidate = new URL(opts.absoluteUrl || this.baseUrl + path);
+    const isUpload = candidate.pathname === '/rest/2.0/pcs/superfile2';
+    const url = outbound(candidate.toString(), isUpload ? this.network.upload : this.network.api);
+    if (candidate.pathname !== new URL(path, this.baseUrl).pathname) throw new Error('Outbound path rejected');
 
     if (!opts.bare && !opts.skipCommonParams) {
       url.searchParams.set('app_id', APP_ID);
@@ -490,12 +499,12 @@ export class TeraboxClient {
       // bound so a hung upstream answers 502 instead of holding the request
       // until the edge drops the client. Calls carrying an upload body are
       // exempt: their transfer is only bounded by the transfer itself.
-      response = await fetch(url.toString(), {
+      response = await safeFetch(url.toString(), isUpload ? this.network.upload : this.network.api, {
         method: opts.method || 'GET',
         headers,
         body,
-        ...(body === undefined ? { signal: AbortSignal.timeout(API_TIMEOUT_MS) } : {}),
-      });
+        signal: AbortSignal.timeout(body === undefined ? API_TIMEOUT_MS : 120_000),
+      }, !opts.bare);
     } catch (error) {
       throw new TeraboxError(-5, `Terabox network error: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -517,14 +526,14 @@ export class TeraboxClient {
     if (response.status < 200 || response.status > 299) {
       // Capture the upstream body: HTTP-level failures (403 WAF pages, rate
       // limit HTML) carry no JSON errno and would otherwise be opaque.
-      const snippet = (await response.text().catch(() => '')).slice(0, 300);
+      await response.body?.cancel().catch(()=>undefined);
       const error = new TeraboxError(-5, `Terabox http error ${response.status}`);
-      if (snippet) error.upstream = snippet;
+      // No upstream body is retained in logs.
       error.httpStatus = response.status;
       throw error;
     }
 
-    const text = await response.text();
+    const text = await textCapped(response);
     let json: any = {};
     if (text) {
       try {
@@ -561,7 +570,7 @@ export class TeraboxClient {
           const tld = host.length >= 2 ? host[host.length - 1]! : 'com';
           const next = `https://${prefix}.${sld}.${tld}`;
           if (next !== this.baseUrl) {
-            this.baseUrl = next;
+            this.baseUrl = outbound(next, this.network.api).origin;
             return this.request<T>(path, opts, attempt, jsTokenTried, true);
           }
         }
@@ -660,15 +669,15 @@ export class TeraboxClient {
   private async fetchMintPage(url: string, withCookie = true): Promise<{ response: Response; html: string }> {
     await this.pace();
     try {
-      const response = await fetch(url, {
+      const response = await safeFetch(url, this.network.api, {
         headers: {
           ...(withCookie ? { Cookie: this.cookie, Referer: this.baseUrl } : {}),
           'User-Agent': DESKTOP_APP_USER_AGENT,
         },
-        redirect: 'follow',
         signal: AbortSignal.timeout(MINT_TIMEOUT_MS),
-      });
-      return { response, html: await response.text() };
+      }, withCookie);
+      if (!response.ok) throw new Error('Unexpected mint response');
+      return { response, html: await textCapped(response) };
     } catch (error) {
       // Raw network/abort failures here previously escaped every wrapper as
       // a plain Error and the fetch handler answered a generic 500; every
@@ -868,7 +877,8 @@ export class TeraboxClient {
         ? setTimeout(() => controller.abort(), opts.headerTimeoutMs ?? RESOLVED_HEADER_TIMEOUT_MS)
         : undefined;
       try {
-        response = await fetch(target, { headers, redirect: 'manual', signal: controller?.signal });
+        if(!credentialLess)validateApiDownload(target,this.network);
+        response = await safeFetch(target, credentialLess ? this.network.cdn : this.network.api, { headers, signal: controller?.signal ?? AbortSignal.timeout(API_TIMEOUT_MS) }, !credentialLess);
         // Follow the CDN hop ourselves: the redirect target is a capability
         // URL that serves bytes with no session, so only the UA (and Range)
         // cross the hop. No pacing here: the capability host is not the API
@@ -881,7 +891,7 @@ export class TeraboxClient {
           finalUrl = new URL(location, finalUrl).toString();
           const hopHeaders: Record<string, string> = { 'User-Agent': WEB_USER_AGENT, Accept: '*/*' };
           if (range) hopHeaders['Range'] = range;
-          response = await fetch(finalUrl, { headers: hopHeaders, redirect: 'manual', signal: controller?.signal });
+          response = await safeFetch(finalUrl, this.network.cdn, { headers: hopHeaders, signal: controller?.signal ?? AbortSignal.timeout(API_TIMEOUT_MS) });
         }
       } catch (error) {
         throw new TeraboxError(
@@ -1131,7 +1141,7 @@ export class TeraboxClient {
           const candidates = [
             ...(Array.isArray(json.server) ? json.server : []),
             ...(json.host ? [json.host] : []),
-          ].filter((host, index, all) => Boolean(host) && all.indexOf(host) === index);
+          ].filter((host, index, all) => typeof host === 'string' && this.network.upload.has(host.toLowerCase()) && Boolean(host) && all.indexOf(host) === index);
           if (!candidates.length) throw es(-5);
           this.uploadHosts = candidates;
           UPLOAD_HOSTS_CACHE.hosts = candidates;

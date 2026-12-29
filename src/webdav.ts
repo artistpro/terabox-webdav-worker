@@ -447,7 +447,7 @@ export function makeMount(opts?: { basePath?: string; rootId?: string }): Mount 
       const rel = absPath.slice(root.length);
       return rel.startsWith('/') ? rel : '/' + rel;
     }
-    return absPath;
+    throw new TeraboxError(-9, 'Resource outside configured root');
   };
   const toTera = (davPath: string): string => {
     if (root === '/') return davPath;
@@ -793,7 +793,7 @@ async function invalidateMeta(
   try {
     await store.metaGeneration(true);
   } catch (error) {
-    console.log(`metaGen bump failed: ${String(error).slice(0, 200)}`);
+    console.log("WebDAV operation failed");
   }
 }
 
@@ -877,7 +877,7 @@ export async function safeRelocate(store: DavStore, items: RelocateItem[]): Prom
       return;
     } catch (error) {
       if (attempt === 3) {
-        console.log(`relocate failed after 3 attempts: ${String(error).slice(0, 200)}`);
+        console.log("WebDAV operation failed");
         return;
       }
       await new Promise((resolve) => setTimeout(resolve, 100 * attempt));
@@ -1907,7 +1907,7 @@ async function handleResumable(
             await store.markFinalized(session.uploadId, 502);
             marked = true;
           } catch (markError) {
-            console.log(`markFinalized(502) failed for ${session.uploadId}: ${String(markError).slice(0, 200)}`);
+            console.log("WebDAV operation failed");
           }
           await invalidateMeta(session.path, store);
           return errorResponse('Integrity check failed', 502);
@@ -1924,7 +1924,7 @@ async function handleResumable(
         await store.markFinalized(session.uploadId, status);
         marked = true;
       } catch (error) {
-        console.log(`markFinalized failed for ${session.uploadId}: ${String(error).slice(0, 200)}`);
+        console.log("WebDAV operation failed");
       }
       await invalidateMeta(session.path, store);
       return new Response(null, { status });
@@ -1933,7 +1933,7 @@ async function handleResumable(
         try {
           await store.releaseFinalize(session.uploadId);
         } catch (error) {
-          console.log(`releaseFinalize failed for ${session.uploadId}: ${String(error).slice(0, 200)}`);
+          console.log("WebDAV operation failed");
         }
       }
     }
@@ -2438,7 +2438,8 @@ async function handlePut(
   }
   // PUT onto a collection is a method mismatch (RFC 7231 §6.5.5).
   if (existing && existing.isDir) return errorResponse('Method Not Allowed', 405, undefined, { Allow: ALLOW_HEADER });
-  const existed = Boolean(existing);
+  if(existing) return errorResponse('Create-only; destination exists',412);
+  const existed = false;
 
   // A KNOWN size above the threshold streams through Terabox's multipart
   // pipeline (precreate → superfile2 chunks → create) so a body the edge
@@ -2458,9 +2459,9 @@ async function handlePut(
     if (streaming) {
       const body = request.body;
       if (!body) throw new TeraboxError(2, 'Missing request body');
-      await client.uploadStream(absPath, declared, Date.now(), body, existed ? 3 : 0);
+      await client.uploadStream(absPath, declared, Date.now(), body, 0);
     } else {
-      await client.upload(absPath, bytes!.byteLength, Date.now(), bytes!, existed ? 3 : 0);
+      await client.upload(absPath, bytes!.byteLength, Date.now(), bytes!, 0);
     }
   } catch (error) {
     // Only observable while streaming: the body stopped short of its

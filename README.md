@@ -1,3 +1,5 @@
+> **Experimental hardened pilot — DO NOT DEPLOY.** The original instructions below describe upstream behavior, not this restricted pilot. Read [ASTRA-PILOT.md](ASTRA-PILOT.md) first.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero.dark.svg" />

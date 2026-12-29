@@ -1,3 +1,4 @@
+import { reserveBudget, type Budget } from './security';
 import { DurableObject } from 'cloudflare:workers';
 import type { Env } from './types';
 
@@ -1072,6 +1073,15 @@ export class DavState extends DurableObject {
     const body = (await request.json()) as Record<string, unknown>;
     try {
       switch (url.pathname) {
+        case '/astra-budget': {
+          const allowed=await this.ctx.storage.transaction(async txn=>{
+            const current=await txn.get<Budget>('astraBudget');
+            const next=reserveBudget(current,new Date(),body.auth===true,Number(body.upload),Number(body.read));
+            if(!next)return false;
+            await txn.put('astraBudget',next); return true;
+          });
+          return Response.json({allowed},{status:allowed?200:429});
+        }
         case '/tokens': {
           const out = coreCheckTokens(
             this.locks,
